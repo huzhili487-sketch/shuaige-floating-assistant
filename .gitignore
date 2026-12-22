@@ -1,0 +1,10 @@
+# Never commit secrets or build output
+signing.keystore
+*.keystore
+*.jks
+build/
+tools/
+*.apk
+local.properties
+# Sprite PNGs are binary; restore from the published .apk.b64 (see AGENTS.md)
+res/drawable-nodpi/*.png

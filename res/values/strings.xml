@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">帅哥悬浮助手</string>
+    <string name="control_label">帅哥代操作（默认关，确认才动）</string>
+    <string name="control_desc">只在你打开代操作开关、并在悬浮确认卡上点「执行」后，才替你点按、滑动或打字；银行、支付、密码类 App 永不操作，密码框永不打字。开关关着时什么都不会做。</string>
+</resources>
