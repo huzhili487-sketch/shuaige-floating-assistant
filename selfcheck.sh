@@ -325,6 +325,36 @@ grep -q "collapseMini" $SRC/OverlayService.java \
 grep -q "不是后台隔离" $SRC/MainActivity.java \
   && pass "I23 honest: foreground operation, not background isolation" || fail "I23 honesty note missing"
 
+# I24 v3.8 代操作实修 (Antigravity audit; user: 后台操作有点敷衍)
+grep -q "realMetrics" $SRC/OverlayService.java \
+  && grep -q "getRealMetrics" $SRC/OverlayService.java \
+  && pass "I24 tap coords scale by realMetrics = screenshot space" || fail "I24 coordinate space mismatch"
+grep -q "requestFreshFrame" $SRC/CaptureService.java \
+  && grep -q "requestFreshFrame" $SRC/OverlayService.java \
+  && grep -q "380" $SRC/OverlayService.java \
+  && pass "I24 fresh clean frame after keyboard close (380ms)" || fail "I24 stale frame risk"
+grep -q "FRAME_LOCK" $SRC/CaptureService.java \
+  && pass "I24 latestFrame lock vs recycle race" || fail "I24 frame race"
+grep -q "controlOn ? 1200" $SRC/DeepSeekClient.java \
+  && grep -q "desc" $SRC/DeepSeekClient.java \
+  && grep -q "more" $SRC/DeepSeekClient.java \
+  && pass "I24 control max_tokens 1200 + desc/more rules" || fail "I24 control rules thin"
+grep -q "planHasMore" $SRC/ControlService.java \
+  && grep -q "extractSayIfJson" $SRC/ControlService.java \
+  && grep -q "extractSayIfJson" $SRC/OverlayService.java \
+  && pass "I24 raw plan JSON never reaches UI/TTS" || fail "I24 JSON leak"
+grep -q "typeWithRetry" $SRC/ControlService.java \
+  && grep -q "findEditable" $SRC/ControlService.java \
+  && grep -q "TYPE_TEXT_VARIATION_PASSWORD" $SRC/ControlService.java \
+  && pass "I24 type tap-focus+retry+password variants refused" || fail "I24 type fragile"
+grep -q "MiniPreviewView" $SRC/OverlayService.java \
+  && grep -q "dodgeMiniIfBlocking" $SRC/OverlayService.java \
+  && grep -q "stepDelayMs" $SRC/OverlayService.java \
+  && pass "I24 numbered targets + dodge + adaptive delays" || fail "I24 preview/execution thin"
+grep -q "step.y < 32" $SRC/OverlayService.java \
+  && grep -q "后台操作" $SRC/OverlayService.java \
+  && pass "I24 pill-zone guard narrowed + more triggers" || fail "I24 guard/triggers"
+
 echo
 [ $FAIL = 0 ] && echo "ALL INVARIANTS PASS" || echo "INVARIANT FAILURES ABOVE"
 exit $FAIL

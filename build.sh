@@ -20,7 +20,7 @@ if [ -f "$OUT/res.zip" ]; then RES_ARG="$OUT/res.zip"; else RES_ARG=""; fi
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest AndroidManifest.xml \
   --min-sdk-version 29 --target-sdk-version 34 \
-  --version-code 28 --version-name 3.7 \
+  --version-code 29 --version-name 3.8 \
   --java "$OUT/gen" \
   $RES_ARG
 
@@ -45,6 +45,6 @@ if [ ! -f signing.keystore ]; then
 fi
 "$BT/apksigner" sign --ks signing.keystore \
   --ks-pass pass:$KS_PASS --key-pass pass:$KS_PASS \
-  --out "$OUT/shuaige-floating-assistant-v3.7.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --verbose "$OUT/shuaige-floating-assistant-v3.7.apk"
-echo "APK: $OUT/shuaige-floating-assistant-v3.7.apk"
+  --out "$OUT/shuaige-floating-assistant-v3.8.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --verbose "$OUT/shuaige-floating-assistant-v3.8.apk"
+echo "APK: $OUT/shuaige-floating-assistant-v3.8.apk"

@@ -35,6 +35,10 @@ public class CaptureService extends Service {
     public static final String EXTRA_RESULT_DATA = "result_data";
     public static final String ACTION_STOP = "com.shuaige.floating.STOP_CAPTURE";
 
+    // v3.8 (Antigravity audit): latestFrame is written on the capture
+    // thread and read/recycled on the main thread; FRAME_LOCK makes
+    // swap+recycle atomic vs compress so no use-after-recycle.
+    private static final Object FRAME_LOCK = new Object();
     private static volatile Bitmap latestFrame;
     private static volatile boolean running;
     private static volatile long lastConvertMs;
@@ -49,21 +53,33 @@ public class CaptureService extends Service {
 
     /** JPEG of the latest frame, or null. Compressed on demand at question time. */
     public static byte[] latestJpeg() {
-        Bitmap b = latestFrame;
-        if (b == null || !running) return null;
-        try {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            b.compress(Bitmap.CompressFormat.JPEG, 70, out);
-            return out.toByteArray();
-        } catch (Exception e) {
-            return null;
+        if (!running) return null;
+        synchronized (FRAME_LOCK) {
+            Bitmap b = latestFrame;
+            if (b == null || b.isRecycled()) return null;
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                b.compress(Bitmap.CompressFormat.JPEG, 70, out);
+                return out.toByteArray();
+            } catch (Exception e) {
+                return null;
+            }
         }
     }
 
+    /** v3.8: bypass the 700ms convert throttle so the NEXT frame
+     *  (e.g. after keyboard/input-bar close) is converted at once
+     *  instead of the model seeing a stale keyboard-covered frame. */
+    public static void requestFreshFrame() {
+        lastConvertMs = 0;
+    }
+
     public static void discardFrame() {
-        Bitmap b = latestFrame;
-        latestFrame = null;
-        if (b != null && !b.isRecycled()) b.recycle();
+        synchronized (FRAME_LOCK) {
+            Bitmap b = latestFrame;
+            latestFrame = null;
+            if (b != null && !b.isRecycled()) b.recycle();
+        }
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -107,10 +123,14 @@ public class CaptureService extends Service {
                         lastConvertMs = now;
                         Bitmap frame = imageToBitmap(image, width, height);
                         if (frame != null) {
-                            Bitmap old = latestFrame;
-                            latestFrame = downscale(frame, 720);
-                            if (old != null && old != latestFrame && !old.isRecycled()) {
-                                old.recycle();
+                            Bitmap scaled = downscale(frame, 720);
+                            synchronized (FRAME_LOCK) {
+                                Bitmap old = latestFrame;
+                                latestFrame = scaled;
+                                if (old != null && old != scaled
+                                        && !old.isRecycled()) {
+                                    old.recycle();
+                                }
                             }
                         }
                     } catch (Exception ignored) {

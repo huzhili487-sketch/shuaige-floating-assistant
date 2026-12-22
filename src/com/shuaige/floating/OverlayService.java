@@ -27,6 +27,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.util.DisplayMetrics;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -156,6 +157,7 @@ public class OverlayService extends Service {
     private boolean confirmShown;
     private List<ControlService.Step> pendingPlan;
     private boolean executingPlan;
+    private boolean planMore; // v3.8 model said more pages follow
     // Mini preview window (user form 2026-12-22, like Agent-VScreen
     // screenshot): top-left mini phone, rainbow border for easy
     // distinction, live frame thumbnail ~1fps + step status + red
@@ -165,7 +167,7 @@ public class OverlayService extends Service {
     // background virtual display (that needs Shizuku, declined).
     private LinearLayout miniRoot;
     private LinearLayout miniBody;
-    private ImageView miniThumb;
+    private MiniPreviewView miniThumb;
     private TextView miniStatus;
     private TextView miniTab;
     private WindowManager.LayoutParams miniParams;
@@ -296,6 +298,17 @@ public class OverlayService extends Service {
 
     private int screenW() {
         return getResources().getDisplayMetrics().widthPixels;
+    }
+
+    /** v3.8 (Antigravity audit): screenshot is the FULL physical
+     *  screen (CaptureService getRealMetrics incl. status/nav bars),
+     *  so tap coordinates must scale by realMetrics too — displayMetrics
+     *  made every vertical tap land systematically too high. */
+    private DisplayMetrics realMetrics() {
+        DisplayMetrics dm = new DisplayMetrics();
+        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        return dm;
     }
 
     private static float clamp01(float v) {
@@ -1477,8 +1490,7 @@ public class OverlayService extends Service {
         miniBody.setOrientation(LinearLayout.VERTICAL);
         miniBody.setBackground(rounded(GLASS, dp(13)));
         miniBody.setPadding(dp(6), dp(6), dp(6), dp(6));
-        miniThumb = new ImageView(this);
-        miniThumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        miniThumb = new MiniPreviewView(this);
         miniThumb.setBackground(rounded(0xFF101014, dp(8)));
         miniBody.addView(miniThumb, new LinearLayout.LayoutParams(
                 dp(108), dp(192)));
@@ -1640,7 +1652,9 @@ public class OverlayService extends Service {
     static boolean isControlTrigger(String q) {
         if (q == null) return false;
         String[] keys = {"操控后台", "帮我完成", "替我操作", "帮我操作",
-                "你来操作", "操控手机", "替我点", "帮我点", "直接操作"};
+                "你来操作", "操控手机", "替我点", "帮我点", "直接操作",
+                "后台操作", "帮我打开", "帮我搜", "替我打开", "你帮我点",
+                "帮我滑", "替我滑", "帮我输入", "替我输入"};
         for (String k : keys) if (q.contains(k)) return true;
         return false;
     }
@@ -1723,6 +1737,7 @@ public class OverlayService extends Service {
         if (!confirmShown) {
             confirmShown = safeAdd(confirmRoot, confirmParams);
         }
+        if (miniThumb != null) miniThumb.setPlan(plan, -1);
         showMini("等你确认，点「执行」才开始");
         if (Prefs.ttsOn(this)) speak("我准备这样操作，你看确认卡，点执行才开始。");
     }
@@ -1759,23 +1774,36 @@ public class OverlayService extends Service {
         if (idx >= plan.size()) {
             executingPlan = false;
             hideMini();
-            deliverAnswer("操作完了，一共 " + plan.size() + " 步。", false);
+            StringBuilder done = new StringBuilder("操作完了：");
+            for (int i = 0; i < plan.size(); i++) {
+                done.append(i + 1).append(".")
+                        .append(plan.get(i).describe()).append("；");
+            }
+            if (planMore) {
+                done.append("后面还有，你再说一句「帮我完成」我接着看新画面规划。");
+            }
+            deliverAnswer(done.toString(), false);
             return;
         }
         executingPlan = true;
         final ControlService.Step step = plan.get(idx);
+        if (miniThumb != null) miniThumb.setPlan(plan, idx);
         showMini("第 " + (idx + 1) + "/" + plan.size() + " 步："
                 + step.describe());
-        // Never tap our own pill zone at the very top.
-        if (("tap".equals(step.type) || "swipe".equals(step.type))
-                && step.y < 40) {
+        // v3.8: only guard our own centered pill zone (permille
+        // y<32 && x 320..680); corner buttons are legitimate targets.
+        if (("tap".equals(step.type) || "swipe".equals(step.type)
+                || "type".equals(step.type))
+                && step.y >= 0 && step.y < 32
+                && step.x > 320 && step.x < 680) {
             executingPlan = false;
             hideMini();
-            deliverAnswer("已停止：目标太靠屏幕顶部，怕点错，不执行。", true);
+            deliverAnswer("已停止：目标压在顶部药丸上，怕点错自己，不执行。", true);
             return;
         }
-        int h = getResources().getDisplayMetrics().heightPixels;
-        ControlService.execute(this, step, screenW(), h,
+        dodgeMiniIfBlocking(step);
+        DisplayMetrics rm = realMetrics();
+        ControlService.execute(this, step, rm.widthPixels, rm.heightPixels,
                 new ControlService.StepCallback() {
                     @Override public void onDone(final boolean ok,
                                                  final String message) {
@@ -1793,9 +1821,36 @@ public class OverlayService extends Service {
                                 }
                                 executePlan(plan, idx + 1);
                             }
-                        }, 650);
+                        }, stepDelayMs(step));
                     }
                 });
+    }
+
+    /** v3.8: if the tap target sits under the mini window, move the
+     *  mini window to the opposite side so it never eats the tap. */
+    private void dodgeMiniIfBlocking(ControlService.Step step) {
+        if (!miniShown || miniCollapsed || miniRoot == null) return;
+        if (step.x < 0 || step.y < 0) return;
+        DisplayMetrics rm = realMetrics();
+        int tx = step.x * rm.widthPixels / 1000;
+        int ty = step.y * rm.heightPixels / 1000;
+        int mw = Math.max(miniRoot.getWidth(), dp(126));
+        int mh = Math.max(miniRoot.getHeight(), dp(260));
+        if (tx >= miniParams.x && tx <= miniParams.x + mw
+                && ty >= miniParams.y && ty <= miniParams.y + mh) {
+            miniLeftEdge = miniParams.x > rm.widthPixels / 2;
+            miniParams.x = miniLeftEdge ? dp(12) : rm.widthPixels - dp(138);
+            safeUpdate(miniRoot, miniParams);
+        }
+    }
+
+    /** v3.8: wait longer after actions that change the page. */
+    private long stepDelayMs(ControlService.Step step) {
+        if ("tap".equals(step.type)) return 900;
+        if ("swipe".equals(step.type)) return 700;
+        if ("type".equals(step.type)) return 500;
+        if ("back".equals(step.type) || "home".equals(step.type)) return 800;
+        return 400;
     }
 
     private void updatePillLabel() {
@@ -2043,6 +2098,13 @@ public class OverlayService extends Service {
                     + "确认后才操作。");
             return;
         }
+        if (isControlTrigger(question) && Prefs.controlOn(this)
+                && !ControlService.isConnected()) {
+            // v3.8: don't burn an API call when accessibility is off.
+            showError("代操作开关开了，但无障碍服务还没开启。"
+                    + "去设置页「代操作」区按引导打开，再让我操作。");
+            return;
+        }
         String apiKey = Prefs.loadApiKey(this);
         if (apiKey == null || apiKey.isEmpty()) {
             showError("还没填 DeepSeek API Key。打开「帅哥悬浮助手」设置页，填一个单独的 Key 保存，再回来问我。");
@@ -2056,9 +2118,11 @@ public class OverlayService extends Service {
         DeepSeekClient.ask(apiKey, q, jpeg, new ArrayList<>(history),
                 Prefs.controlOn(this),
                 new DeepSeekClient.Callback() {
-                    @Override public void onReply(final String text) {
+                    @Override public void onReply(String replyText) {
+                        final String text0 = replyText;
                         handler.post(new Runnable() {
                             @Override public void run() {
+                                String text = text0;
                                 asking = false;
                                 // Phase-2: a plan reply becomes a
                                 // confirm card, never direct action.
@@ -2067,6 +2131,7 @@ public class OverlayService extends Service {
                                                 ? ControlService.parsePlan(text)
                                                 : null;
                                 if (plan != null) {
+                                    planMore = ControlService.planHasMore(text);
                                     String say = ControlService.planSay(text);
                                     history.add(question);
                                     history.add(say.isEmpty()
@@ -2082,6 +2147,9 @@ public class OverlayService extends Service {
                                     }
                                     return;
                                 }
+                                // v3.8: never show raw plan JSON / TTS it.
+                                String clean = ControlService.extractSayIfJson(text);
+                                if (clean != null) text = clean;
                                 history.add(question);
                                 history.add(text);
                                 while (history.size() > 40) history.remove(0);
@@ -2214,7 +2282,13 @@ public class OverlayService extends Service {
         showQuestionBubble(q);       // tiny bubble under pill, brief
         handler.removeCallbacks(questionToPill);
         handler.postDelayed(questionToPill, 1250);
-        ask(q);
+        // v3.8: keyboard/input-bar just closed; wait 380ms and force
+        // a fresh frame so the model sees the clean screen, not the
+        // stale keyboard-covered one (700ms throttle bypassed).
+        CaptureService.requestFreshFrame();
+        handler.postDelayed(new Runnable() {
+            @Override public void run() { ask(q); }
+        }, 380);
     }
 
     /** Answer/error ready: respect minimum question-bubble time, then card. */
@@ -2623,6 +2697,63 @@ public class OverlayService extends Service {
      *  120 frames at 24fps v2.6, generated by make_sprites.py from the
      *  real animated avatar videos). Inter-frame blend + 160ms sheet
      *  crossfade; driven by vsync ValueAnimator. */
+    /**
+     * v3.8 mini preview: live thumbnail + numbered target markers.
+     * Confirm stage shows all targets 1..n and swipe paths; execution
+     * highlights the current step. Coordinates are permille of the
+     * full screen, matching the screenshot the model planned on.
+     */
+    private class MiniPreviewView extends View {
+        private android.graphics.Bitmap bmp;
+        private List<ControlService.Step> plan;
+        private int current = -1;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        MiniPreviewView(Context c) { super(c); }
+
+        void setImageBitmap(android.graphics.Bitmap b) {
+            bmp = b;
+            invalidate();
+        }
+
+        void setPlan(List<ControlService.Step> p, int cur) {
+            plan = p;
+            current = cur;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int w = getWidth(), h = getHeight();
+            if (bmp != null && !bmp.isRecycled()) {
+                canvas.drawBitmap(bmp, null, new Rect(0, 0, w, h), paint);
+            }
+            if (plan == null) return;
+            for (int i = 0; i < plan.size(); i++) {
+                ControlService.Step st = plan.get(i);
+                if (st.x < 0 || st.y < 0) continue;
+                float cx = st.x * w / 1000f;
+                float cy = st.y * h / 1000f;
+                boolean cur = (i == current);
+                if ("swipe".equals(st.type) && st.x2 >= 0 && st.y2 >= 0) {
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(dp(cur ? 3 : 2));
+                    paint.setColor(cur ? 0xFFFF5252 : 0xFFFFC107);
+                    canvas.drawLine(cx, cy, st.x2 * w / 1000f,
+                            st.y2 * h / 1000f, paint);
+                }
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(cur ? 0xFFFF5252 : 0xFFFFC107);
+                canvas.drawCircle(cx, cy, dp(cur ? 11 : 9), paint);
+                paint.setColor(0xFF141418);
+                paint.setTextSize(dp(11));
+                paint.setTextAlign(Paint.Align.CENTER);
+                canvas.drawText(String.valueOf(i + 1), cx,
+                        cy + dp(4), paint);
+            }
+        }
+    }
+
     private static class SpriteAvatar extends View {
         static final int IDLE = 0, WORKING = 1, WAKING = 2, MAKING = 3,
                 MILESTONE = 4;

@@ -37,10 +37,15 @@ public final class DeepSeekClient {
     private static final String CONTROL_RULES =
             "用户已打开代操作开关。如果用户明确要求你替他操作手机（点、滑、打字、返回、回桌面），"
             + "只回复一个JSON，不要任何其他文字："
-            + "{\"say\":\"一句话说明\",\"plan\":[{\"type\":\"tap\",\"x\":500,\"y\":500}]}。"
-            + "动作类型：tap{x,y}、swipe{x,y,x2,y2}、type{text}、wait{ms}、back、home。"
+            + "{\"say\":\"一句话说明\",\"plan\":[{\"type\":\"tap\",\"x\":500,\"y\":500,\"desc\":\"点搜索框\"}]}。"
+            + "动作类型：tap{x,y,desc}、swipe{x,y,x2,y2,desc}、type{text,x,y,desc}、wait{ms,desc}、back、home。"
+            + "每步必须带desc：用中文写清目标控件是什么（如点右上角搜索图标、在搜索框输入），让用户确认时看得懂。"
+            + "type可带x,y表示输入框位置，未聚焦时先点选再打字；已聚焦可省略x,y。"
             + "坐标是屏幕千分比：x横向0左1000右，y纵向0顶1000底，按截图估算要点的中心。"
-            + "最多5步，只做用户要求的那件事，不要多做。看不清位置就不要给计划，正常文字回答说明。"
+            + "最多5步，只做用户要求的那件事，不要多做。任务要翻页时只规划当前截图看得见的步骤，"
+            + "并在JSON里加\"more\":true表示后面还有，不要瞎猜下一页坐标。"
+            + "没有截图时除back/home外不要编造点击坐标，正常文字回答说明看不到屏幕。"
+            + "看不清位置就不要给计划，正常文字回答说明。"
             + "绝不计划付款、输密码、输验证码、转账、删除、发送消息给别人这类不可逆或敏感动作；"
             + "遇到这类要求用正常文字拒绝并提醒他亲手做。"
             + "如果用户只是聊天提问，正常文字回答，不要输出JSON。";
@@ -64,7 +69,7 @@ public final class DeepSeekClient {
                     // drops if the server-side default changes.
                     body.put("reasoning_effort", "high");
                     body.put("thinking", new JSONObject().put("type", "enabled"));
-                    body.put("max_tokens", controlOn ? 800 : 500);
+                    body.put("max_tokens", controlOn ? 1200 : 500);
                     JSONArray messages = new JSONArray();
                     messages.put(new JSONObject().put("role", "system").put("content",
                             controlOn ? PERSONA + CONTROL_RULES : PERSONA));

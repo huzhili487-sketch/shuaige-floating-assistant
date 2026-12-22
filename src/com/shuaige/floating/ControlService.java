@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.InputType;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -69,16 +70,24 @@ public class ControlService extends AccessibilityService {
         public String type;      // tap / swipe / type / wait / back / home
         public int x, y, x2, y2; // normalized 0..1000
         public String text;      // for type
+        public String desc;      // v3.8: model Chinese target description
         public int ms;           // for wait
 
+        /** Confirm-card wording: readable target first, coords after. */
         public String describe() {
-            if ("tap".equals(type)) return "点按屏幕位置（" + x + "，" + y + "）";
+            String d = desc == null ? "" : desc.trim();
+            if ("tap".equals(type))
+                return (d.isEmpty() ? "点按" : d) + "（" + x + "，" + y + "）";
             if ("swipe".equals(type))
-                return "从（" + x + "，" + y + "）滑到（" + x2 + "，" + y2 + "）";
-            if ("type".equals(type)) return "在输入框里打字：「" + text + "」";
-            if ("wait".equals(type)) return "等 " + Math.max(1, ms / 1000) + " 秒";
-            if ("back".equals(type)) return "按返回键";
-            if ("home".equals(type)) return "回到桌面";
+                return (d.isEmpty() ? "滑动" : d) + "（" + x + "，" + y
+                        + " → " + x2 + "，" + y2 + "）";
+            if ("type".equals(type))
+                return (d.isEmpty() ? "在输入框里打字" : d) + "：「" + text + "」";
+            if ("wait".equals(type))
+                return (d.isEmpty() ? "等待" : d) + " "
+                        + Math.max(1, Math.round(ms / 1000f)) + " 秒";
+            if ("back".equals(type)) return d.isEmpty() ? "按返回键" : d;
+            if ("home".equals(type)) return d.isEmpty() ? "回到桌面" : d;
             return "未知动作";
         }
     }
@@ -110,16 +119,22 @@ public class ControlService extends AccessibilityService {
                 st.x2 = clamp1000(o.optInt("x2", -1));
                 st.y2 = clamp1000(o.optInt("y2", -1));
                 st.text = o.optString("text", "");
+                st.desc = o.optString("desc", "").trim();
+                if (st.desc.length() > 60) st.desc = st.desc.substring(0, 60);
                 st.ms = Math.max(300, Math.min(5000, o.optInt("ms", 800)));
                 if ("tap".equals(st.type)) {
                     if (st.x < 0 || st.y < 0) continue;
                 } else if ("swipe".equals(st.type)) {
                     if (st.x < 0 || st.y < 0 || st.x2 < 0 || st.y2 < 0) continue;
+                    // v3.8: zero-distance swipe is a model error, drop it.
+                    if (Math.abs(st.x2 - st.x) + Math.abs(st.y2 - st.y) < 10)
+                        continue;
                 } else if ("type".equals(st.type)) {
                     if (st.text.isEmpty() || st.text.length() > 200) continue;
-                    String t = st.text.toLowerCase();
+                    String t = (st.text + " " + st.desc).toLowerCase();
                     if (t.contains("密码") || t.contains("验证码")
-                            || t.contains("password")) continue;
+                            || t.contains("口令") || t.contains("password"))
+                        continue;
                 } else if (!"wait".equals(st.type) && !"back".equals(st.type)
                         && !"home".equals(st.type)) {
                     continue;
@@ -143,6 +158,35 @@ public class ControlService extends AccessibilityService {
         } catch (Exception e) {
             return "";
         }
+    }
+
+    /** v3.8: model flagged more pages after this visible plan. */
+    public static boolean planHasMore(String reply) {
+        if (reply == null) return false;
+        int a = reply.indexOf('{');
+        int b = reply.lastIndexOf('}');
+        if (a < 0 || b <= a) return false;
+        try {
+            return new JSONObject(reply.substring(a, b + 1))
+                    .optBoolean("more", false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * v3.8: if a reply is (or wraps) plan JSON but yielded no usable
+     * plan, return only its human "say" so raw JSON never reaches the
+     * reply card / TTS. Returns null for normal chat text.
+     */
+    public static String extractSayIfJson(String reply) {
+        if (reply == null) return null;
+        String s = reply.trim();
+        boolean looksJson = s.startsWith("{") || s.startsWith("```")
+                || s.contains("\"plan\"");
+        if (!looksJson) return null;
+        String say = planSay(s);
+        return say.isEmpty() ? "我没看清该点哪里，你再说具体一点。" : say;
     }
 
     private static int clamp1000(int v) {
@@ -174,12 +218,13 @@ public class ControlService extends AccessibilityService {
                             @Override public void run() { cb.onDone(true, ""); }
                         }, step.ms);
             } else if ("back".equals(step.type)) {
-                cb.onDone(svc.performGlobalAction(GLOBAL_ACTION_BACK), "");
+                boolean ok = svc.performGlobalAction(GLOBAL_ACTION_BACK);
+                cb.onDone(ok, ok ? "" : "返回键没生效，可能已在桌面。");
             } else if ("home".equals(step.type)) {
-                cb.onDone(svc.performGlobalAction(GLOBAL_ACTION_HOME), "");
+                boolean ok = svc.performGlobalAction(GLOBAL_ACTION_HOME);
+                cb.onDone(ok, ok ? "" : "回桌面没生效。");
             } else if ("type".equals(step.type)) {
-                cb.onDone(svc.typeIntoFocused(step.text),
-                        "没找到可输入的框，或那是密码框，我不打。");
+                svc.typeStep(ctx, step, screenW, screenH, cb);
             } else if ("tap".equals(step.type) || "swipe".equals(step.type)) {
                 Path path = new Path();
                 path.moveTo(step.x * screenW / 1000f, step.y * screenH / 1000f);
@@ -213,32 +258,113 @@ public class ControlService extends AccessibilityService {
         }
     }
 
-    /** Type into the focused editable field. Password fields refused. */
-    private boolean typeIntoFocused(String text) {
-        if (Build.VERSION.SDK_INT < 21) return false;
+    /**
+     * v3.8 type step: optional (x,y) tap-focus first, then up to 3
+     * focus retries (keyboard/focus lag on ColorOS). Password fields
+     * refused by isPassword AND InputType password variations.
+     */
+    private void typeStep(final android.content.Context ctx, final Step step,
+                          int screenW, int screenH, final StepCallback cb) {
+        Runnable attempt = new Runnable() {
+            @Override public void run() { typeWithRetry(step.text, 3, cb); }
+        };
+        if (step.x >= 0 && step.y >= 0) {
+            Path path = new Path();
+            path.moveTo(step.x * screenW / 1000f, step.y * screenH / 1000f);
+            GestureDescription g = new GestureDescription.Builder()
+                    .addStroke(new GestureDescription.StrokeDescription(path, 0, 60))
+                    .build();
+            boolean sent = dispatchGesture(g, new GestureResultCallback() {
+                @Override public void onCompleted(GestureDescription gd) {
+                    new android.os.Handler(android.os.Looper.getMainLooper())
+                            .postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    typeWithRetry(step.text, 3, cb);
+                                }
+                            }, 350);
+                }
+                @Override public void onCancelled(GestureDescription gd) {
+                    typeWithRetry(step.text, 3, cb);
+                }
+            }, null);
+            if (!sent) attempt.run();
+        } else {
+            attempt.run();
+        }
+    }
+
+    private void typeWithRetry(final String text, final int triesLeft,
+                               final StepCallback cb) {
+        String err = typeOnce(text);
+        if (err == null) { cb.onDone(true, ""); return; }
+        if (triesLeft <= 1 || err.contains("密码")) {
+            cb.onDone(false, err);
+            return;
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(new Runnable() {
+                    @Override public void run() {
+                        typeWithRetry(text, triesLeft - 1, cb);
+                    }
+                }, 400);
+    }
+
+    /** Returns null on success, else a plain-Chinese reason. */
+    private String typeOnce(String text) {
+        if (Build.VERSION.SDK_INT < 21) return "系统太旧，打不了字。";
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return false;
-        AccessibilityNodeInfo focus =
-                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-        if (focus == null) return false;
+        if (root == null) return "没找到可输入的框。";
+        AccessibilityNodeInfo focus = null;
         try {
-            if (focus.isPassword()) return false; // never type passwords
-            if (!focus.isEditable()) return false;
+            focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focus == null) focus = findEditable(root, 0);
+            if (focus == null) return "没找到可输入的框，先点一下输入框再让我打。";
+            if (isPasswordField(focus)) return "那是密码框，我不打。";
+            if (!focus.isEditable()) return "那个框不能输入。";
             CharSequence cur = focus.getText();
             String base = cur == null ? "" : cur.toString();
-            // Hint text shows as getText() on some OEMs when empty;
-            // if it equals the hint, treat field as empty.
             if (Build.VERSION.SDK_INT >= 26 && base.equals(
                     String.valueOf(focus.getHintText()))) base = "";
             Bundle args = new Bundle();
             args.putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                     base + text);
-            return focus.performAction(
+            boolean ok = focus.performAction(
                     AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            return ok ? null : "打字没成功，框可能不支持。";
         } finally {
-            focus.recycle();
+            if (focus != null) focus.recycle();
             root.recycle();
         }
+    }
+
+    private static boolean isPasswordField(AccessibilityNodeInfo n) {
+        if (n.isPassword()) return true; // never type passwords
+        int it = n.getInputType();
+        int variation = it & InputType.TYPE_MASK_VARIATION;
+        int cls = it & InputType.TYPE_MASK_CLASS;
+        return (cls == InputType.TYPE_CLASS_TEXT
+                && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+                || (cls == InputType.TYPE_CLASS_NUMBER
+                && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+    }
+
+    /** Breadth-limited search for a visible editable node. */
+    private AccessibilityNodeInfo findEditable(AccessibilityNodeInfo node,
+                                               int depth) {
+        if (node == null || depth > 6) return null;
+        if (node.isEditable() && node.isVisibleToUser()) {
+            return AccessibilityNodeInfo.obtain(node);
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            AccessibilityNodeInfo found = findEditable(child, depth + 1);
+            child.recycle();
+            if (found != null) return found;
+        }
+        return null;
     }
 }

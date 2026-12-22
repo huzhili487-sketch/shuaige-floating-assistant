@@ -370,3 +370,13 @@ minSdk 29，target/compileSdk 34。成品 `build/shuaige-floating-assistant-v3.1
   versionCode 19, same signing cert, APK 2.1MB. Preview preview_v28.py
   (full-width proportion): ~/workspace/your_files/shuaige-floating-v2.8-preview.mp4.
   NOT device-verified: on-device fit + tap landing need user check.
+
+- v3.8 (2026-12-22): 代操作实修。机主反馈后台操作敷衍；反重力
+  (Antigravity) 完成根因分析+交接包后额度耗尽，改动滞留机主电脑，
+  帅哥按交接规格在云端重新实现：realMetrics 坐标对齐、380ms+强制
+  新帧、FRAME_LOCK、desc/more/max_tokens1200、extractSayIfJson、
+  type 点选聚焦+重试+密码变体、MiniPreviewView 编号落点、
+  dodgeMiniIfBlocking、药丸区守卫、触发词扩充、自适应步间等待。
+  selfcheck I24 新增 8 项，90 项全 PASS；原始签名构建
+  versionCode 29，APK SHA-256 1e2cb5236de8dda36add8a3f14ae519963998653015c1c84ce1257ef752be005。
+  代码/自检已验证，OPPO Reno14 Pro 真机待验。
