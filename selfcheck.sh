@@ -325,6 +325,33 @@ grep -q "collapseMini" $SRC/OverlayService.java \
 grep -q "不是后台隔离" $SRC/MainActivity.java \
   && pass "I23 honest: foreground operation, not background isolation" || fail "I23 honesty note missing"
 
+# I24 Control quality & accuracy fixes (post-v3.7)
+grep -q "realMetrics" $SRC/OverlayService.java \
+  && grep -q "getRealMetrics" $SRC/OverlayService.java \
+  && pass "I24 control coordinates use real screen metrics (matching CaptureService)" || fail "I24 realMetrics missing"
+grep -q "FRAME_LOCK" $SRC/CaptureService.java \
+  && grep -q "requestFreshFrame" $SRC/CaptureService.java \
+  && pass "I24 CaptureService frame lock + fresh frame request" || fail "I24 CaptureService lock/fresh missing"
+grep -q "hadUiOverlay" $SRC/OverlayService.java \
+  && grep -q "CaptureService.requestFreshFrame()" $SRC/OverlayService.java \
+  && pass "I24 submitQuestion waits for clean post-keyboard frame" || fail "I24 clean frame delay missing"
+grep -q 'desc' $SRC/DeepSeekClient.java \
+  && grep -q "st.desc" $SRC/ControlService.java \
+  && grep -q "MiniPreviewView" $SRC/OverlayService.java \
+  && grep -q "setPreview" $SRC/OverlayService.java \
+  && pass "I24 step desc labels + mini preview target markers" || fail "I24 desc/preview markers missing"
+grep -q "extractSayIfJson" $SRC/ControlService.java \
+  && grep -q "extractSayIfJson" $SRC/OverlayService.java \
+  && pass "I24 JSON reply fallback prevents leaking raw JSON to UI/TTS" || fail "I24 JSON fallback missing"
+grep -q "typeWithRetry" $SRC/ControlService.java \
+  && grep -q "isPasswordNode" $SRC/ControlService.java \
+  && pass "I24 type retries focus + checks InputType password flags" || fail "I24 type retry/password guard missing"
+grep -q "dodgeMiniIfBlocking" $SRC/OverlayService.java \
+  && grep -q "step.x >= 320 && step.x <= 680" $SRC/OverlayService.java \
+  && pass "I24 mini window dodges taps + top guard limited to centered pill" || fail "I24 dodge/top guard missing"
+grep -q "wantControl && !ControlService.isConnected()" $SRC/OverlayService.java \
+  && pass "I24 pre-checks accessibility connection before calling DeepSeek" || fail "I24 pre-check missing"
+
 echo
 [ $FAIL = 0 ] && echo "ALL INVARIANTS PASS" || echo "INVARIANT FAILURES ABOVE"
 exit $FAIL

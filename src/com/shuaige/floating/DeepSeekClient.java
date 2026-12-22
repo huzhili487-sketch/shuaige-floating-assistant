@@ -35,12 +35,14 @@ public final class DeepSeekClient {
     // proposes a plan; the user confirms each plan on a card before
     // anything moves. Coordinates normalized 0..1000.
     private static final String CONTROL_RULES =
-            "用户已打开代操作开关。如果用户明确要求你替他操作手机（点、滑、打字、返回、回桌面），"
-            + "只回复一个JSON，不要任何其他文字："
-            + "{\"say\":\"一句话说明\",\"plan\":[{\"type\":\"tap\",\"x\":500,\"y\":500}]}。"
-            + "动作类型：tap{x,y}、swipe{x,y,x2,y2}、type{text}、wait{ms}、back、home。"
-            + "坐标是屏幕千分比：x横向0左1000右，y纵向0顶1000底，按截图估算要点的中心。"
-            + "最多5步，只做用户要求的那件事，不要多做。看不清位置就不要给计划，正常文字回答说明。"
+            "用户已打开代操作开关。如果用户明确要求你替他操作手机（点、滑、打字、打开、搜索、返回、回桌面），"
+            + "认真看清当前截图里的真实界面元素再规划，只回复一个JSON，不要任何其他文字或markdown代码块："
+            + "{\"say\":\"一句话说明准备怎么做\",\"more\":false,\"plan\":[{\"type\":\"tap\",\"x\":500,\"y\":500,\"desc\":\"点「确定」按钮\"}]}。"
+            + "动作类型：tap{x,y,desc}、swipe{x,y,x2,y2,desc}、type{text,x,y,desc}（x,y可选，若输入框还没聚焦可写上框中心坐标）、wait{ms,desc}、back{desc}、home{desc}。"
+            + "每步必须写简短准确的中文desc说明要操作哪个控件或目的（如「点顶部搜索框」「向上滑动看更多」「输入咖啡」），绝不敷衍。"
+            + "坐标是整块屏幕千分比：x横向0左1000右，y纵向0顶1000底，务必对准截图里目标控件正中心。"
+            + "最多5步，只规划当前截图里看得见的元素；如果需要点进去后看新页面再做下一步，不要瞎猜下一页的坐标，只规划当前页可见步骤并把more设为true，在say里说明进去后还要做什么。"
+            + "如果没有截图且任务不是纯back/home，或目标按钮在截图里看不清，不要编造坐标，用正常文字说明缺什么、提醒他先点开看屏或滑到目标位置。"
             + "绝不计划付款、输密码、输验证码、转账、删除、发送消息给别人这类不可逆或敏感动作；"
             + "遇到这类要求用正常文字拒绝并提醒他亲手做。"
             + "如果用户只是聊天提问，正常文字回答，不要输出JSON。";
@@ -64,7 +66,7 @@ public final class DeepSeekClient {
                     // drops if the server-side default changes.
                     body.put("reasoning_effort", "high");
                     body.put("thinking", new JSONObject().put("type", "enabled"));
-                    body.put("max_tokens", controlOn ? 800 : 500);
+                    body.put("max_tokens", controlOn ? 1200 : 500);
                     JSONArray messages = new JSONArray();
                     messages.put(new JSONObject().put("role", "system").put("content",
                             controlOn ? PERSONA + CONTROL_RULES : PERSONA));

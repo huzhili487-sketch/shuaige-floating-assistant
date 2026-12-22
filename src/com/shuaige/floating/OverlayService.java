@@ -155,7 +155,10 @@ public class OverlayService extends Service {
     private WindowManager.LayoutParams confirmParams;
     private boolean confirmShown;
     private List<ControlService.Step> pendingPlan;
+    private boolean pendingPlanMore;
     private boolean executingPlan;
+    private boolean pendingAsk;
+    private Runnable pendingAskRunnable;
     // Mini preview window (user form 2026-12-22, like Agent-VScreen
     // screenshot): top-left mini phone, rainbow border for easy
     // distinction, live frame thumbnail ~1fps + step status + red
@@ -165,7 +168,7 @@ public class OverlayService extends Service {
     // background virtual display (that needs Shizuku, declined).
     private LinearLayout miniRoot;
     private LinearLayout miniBody;
-    private ImageView miniThumb;
+    private MiniPreviewView miniThumb;
     private TextView miniStatus;
     private TextView miniTab;
     private WindowManager.LayoutParams miniParams;
@@ -296,6 +299,13 @@ public class OverlayService extends Service {
 
     private int screenW() {
         return getResources().getDisplayMetrics().widthPixels;
+    }
+
+    /** Full physical screen metrics matching CaptureService screenshot space. */
+    private android.util.DisplayMetrics realMetrics() {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        return dm;
     }
 
     private static float clamp01(float v) {
@@ -1477,7 +1487,7 @@ public class OverlayService extends Service {
         miniBody.setOrientation(LinearLayout.VERTICAL);
         miniBody.setBackground(rounded(GLASS, dp(13)));
         miniBody.setPadding(dp(6), dp(6), dp(6), dp(6));
-        miniThumb = new ImageView(this);
+        miniThumb = new MiniPreviewView(this);
         miniThumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
         miniThumb.setBackground(rounded(0xFF101014, dp(8)));
         miniBody.addView(miniThumb, new LinearLayout.LayoutParams(
@@ -1624,7 +1634,7 @@ public class OverlayService extends Service {
         byte[] jpeg = CaptureService.latestJpeg();
         if (jpeg == null || jpeg.length == 0) {
             miniThumb.setImageBitmap(null);
-            if (miniStatus != null && !executingPlan) {
+            if (miniStatus != null && !executingPlan && pendingPlan == null) {
                 miniStatus.setText("未开看屏，预览无画面（操作仍需确认）");
             }
             return;
@@ -1639,8 +1649,10 @@ public class OverlayService extends Service {
     /** Voice/text trigger phrases, both input paths equal. */
     static boolean isControlTrigger(String q) {
         if (q == null) return false;
-        String[] keys = {"操控后台", "帮我完成", "替我操作", "帮我操作",
-                "你来操作", "操控手机", "替我点", "帮我点", "直接操作"};
+        String[] keys = {"操控后台", "后台操作", "帮我完成", "替我操作", "帮我操作",
+                "你来操作", "操控手机", "替我点", "帮我点", "直接操作",
+                "帮我打开", "帮我搜", "帮我关", "替我按", "帮我按",
+                "帮我滑", "帮我输", "替我完成", "给我操作"};
         for (String k : keys) if (q.contains(k)) return true;
         return false;
     }
@@ -1682,6 +1694,8 @@ public class OverlayService extends Service {
         cancel.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 pendingPlan = null;
+                pendingPlanMore = false;
+                if (miniThumb != null) miniThumb.setPreview(null, -1);
                 hideConfirmCard();
                 hideMini();
                 deliverAnswer("好，不操作了。", false);
@@ -1707,24 +1721,33 @@ public class OverlayService extends Service {
                 + PILL_VISUAL_H_DP + 12);
     }
 
-    private void showConfirmCard(List<ControlService.Step> plan, String say) {
+    private void showConfirmCard(List<ControlService.Step> plan, String say,
+                                 boolean more) {
         if (blockedNow || !windowShown || confirmRoot == null) return;
         hideCardInstant();
         hideQuestionBubble();
         pendingPlan = plan;
+        pendingPlanMore = more;
         StringBuilder sb = new StringBuilder();
         if (say != null && !say.isEmpty()) sb.append(say).append("\n");
         for (int i = 0; i < plan.size(); i++) {
             sb.append(i + 1).append(". ")
                     .append(plan.get(i).describe()).append("\n");
         }
+        if (more) {
+            sb.append("（页面切换后可继续下一步）\n");
+        }
+        if (!CaptureService.isRunning()) {
+            sb.append("提示：当前未开看屏，预览窗看不到点击落点。\n");
+        }
         sb.append("点「执行」才开始，敏感 App 里会自动停。");
         confirmText.setText(sb.toString());
         if (!confirmShown) {
             confirmShown = safeAdd(confirmRoot, confirmParams);
         }
-        showMini("等你确认，点「执行」才开始");
-        if (Prefs.ttsOn(this)) speak("我准备这样操作，你看确认卡，点执行才开始。");
+        if (miniThumb != null) miniThumb.setPreview(plan, -1);
+        showMini("等你确认（看预览标点），点「执行」才开始");
+        if (Prefs.ttsOn(this)) speak("我准备这样操作，你看确认卡和预览标点，点执行才开始。");
     }
 
     void hideConfirmCard() {
@@ -1736,9 +1759,46 @@ public class OverlayService extends Service {
     /** Abort any pending/executing plan (blocked app, destroy). */
     private void abortPlan() {
         pendingPlan = null;
+        pendingPlanMore = false;
         executingPlan = false;
+        if (miniThumb != null) miniThumb.setPreview(null, -1);
         hideConfirmCard();
         hideMini();
+    }
+
+    private void dodgeMiniIfBlocking(int tapX, int tapY, int rw) {
+        if (!miniShown || miniCollapsed || miniRoot == null) return;
+        int w = Math.max(dp(120), miniRoot.getWidth());
+        int h = Math.max(dp(200), miniRoot.getHeight());
+        if (tapX >= miniParams.x - dp(8) && tapX <= miniParams.x + w + dp(8)
+                && tapY >= miniParams.y - dp(8) && tapY <= miniParams.y + h + dp(8)) {
+            miniParams.x = (tapX < rw / 2)
+                    ? Math.max(dp(12), rw - w - dp(12))
+                    : dp(12);
+            safeUpdate(miniRoot, miniParams);
+        }
+    }
+
+    private static long stepDelayMs(String type) {
+        if ("tap".equals(type)) return 900;
+        if ("swipe".equals(type)) return 750;
+        if ("back".equals(type) || "home".equals(type)) return 850;
+        if ("type".equals(type)) return 500;
+        return 150;
+    }
+
+    private String formatDoneSummary(List<ControlService.Step> plan) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("已完成 ").append(plan.size()).append(" 步：");
+        for (int i = 0; i < plan.size(); i++) {
+            if (i > 0) sb.append("；");
+            sb.append(i + 1).append(". ").append(plan.get(i).describe());
+        }
+        sb.append("。");
+        if (pendingPlanMore) {
+            sb.append("页面切换后如还要继续，点「追问」或再叫我操作。");
+        }
+        return sb.toString();
     }
 
     private void executePlan(final List<ControlService.Step> plan,
@@ -1749,6 +1809,8 @@ public class OverlayService extends Service {
                 && !isImePackage(fg) && Prefs.isBlocked(this, fg);
         if (!Prefs.controlOn(this) || blockedNow || fgBlocked) {
             executingPlan = false;
+            pendingPlanMore = false;
+            if (miniThumb != null) miniThumb.setPreview(null, -1);
             hideMini();
             deliverAnswer("已停止操作："
                     + (fgBlocked || blockedNow
@@ -1758,32 +1820,59 @@ public class OverlayService extends Service {
         }
         if (idx >= plan.size()) {
             executingPlan = false;
-            hideMini();
-            deliverAnswer("操作完了，一共 " + plan.size() + " 步。", false);
+            final String summary = formatDoneSummary(plan);
+            pendingPlanMore = false;
+            if (miniThumb != null) miniThumb.setPreview(plan, plan.size());
+            showMini("操作完成，刷新画面…");
+            CaptureService.requestFreshFrame();
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    refreshMiniThumb();
+                }
+            }, 420);
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (miniThumb != null) miniThumb.setPreview(null, -1);
+                    hideMini();
+                    deliverAnswer(summary, false);
+                }
+            }, 900);
             return;
         }
         executingPlan = true;
         final ControlService.Step step = plan.get(idx);
+        if (miniThumb != null) miniThumb.setPreview(plan, idx);
         showMini("第 " + (idx + 1) + "/" + plan.size() + " 步："
                 + step.describe());
-        // Never tap our own pill zone at the very top.
+        // Never tap our own centered top pill zone (x 320..680, y < 32).
         if (("tap".equals(step.type) || "swipe".equals(step.type))
-                && step.y < 40) {
+                && step.y < 32 && step.x >= 320 && step.x <= 680) {
             executingPlan = false;
+            pendingPlanMore = false;
+            if (miniThumb != null) miniThumb.setPreview(null, -1);
             hideMini();
-            deliverAnswer("已停止：目标太靠屏幕顶部，怕点错，不执行。", true);
+            deliverAnswer("已停止：目标落在顶部药丸位置，怕误触自己，不执行。", true);
             return;
         }
-        int h = getResources().getDisplayMetrics().heightPixels;
-        ControlService.execute(this, step, screenW(), h,
+        android.util.DisplayMetrics rm = realMetrics();
+        int rw = rm.widthPixels, rh = rm.heightPixels;
+        if (("tap".equals(step.type) || "swipe".equals(step.type)
+                || ("type".equals(step.type) && step.x >= 0 && step.y >= 0))) {
+            dodgeMiniIfBlocking(Math.round(step.x * rw / 1000f),
+                    Math.round(step.y * rh / 1000f), rw);
+        }
+        ControlService.execute(this, step, rw, rh,
                 new ControlService.StepCallback() {
                     @Override public void onDone(final boolean ok,
                                                  final String message) {
+                        long delay = ok ? stepDelayMs(step.type) : 250;
                         handler.postDelayed(new Runnable() {
                             @Override public void run() {
                                 if (!executingPlan) return; // aborted
                                 if (!ok) {
                                     executingPlan = false;
+                                    pendingPlanMore = false;
+                                    if (miniThumb != null) miniThumb.setPreview(null, -1);
                                     hideMini();
                                     deliverAnswer("第 " + (idx + 1)
                                             + " 步没成，停下了。"
@@ -1791,9 +1880,10 @@ public class OverlayService extends Service {
                                             true);
                                     return;
                                 }
+                                CaptureService.requestFreshFrame();
                                 executePlan(plan, idx + 1);
                             }
-                        }, 650);
+                        }, delay);
                     }
                 });
     }
@@ -2037,10 +2127,16 @@ public class OverlayService extends Service {
 
     private void ask(final String question) {
         if (asking) { toast("上一句还在想，等一下。"); return; }
-        if (isControlTrigger(question) && !Prefs.controlOn(this)) {
+        boolean wantControl = isControlTrigger(question);
+        if (wantControl && !Prefs.controlOn(this)) {
             showError("代操作开关还关着（默认关）。去设置页「代操作」区打开开关，"
                     + "再启用无障碍服务，然后打字或语音说「帮我完成…」我才会拟计划，"
                     + "确认后才操作。");
+            return;
+        }
+        if (wantControl && !ControlService.isConnected()) {
+            showError("代操作开关开了，但无障碍服务还没开启。去设置页「代操作」区"
+                    + "按引导打开「帅哥代操作」，再让我操作。");
             return;
         }
         String apiKey = Prefs.loadApiKey(this);
@@ -2051,8 +2147,14 @@ public class OverlayService extends Service {
         asking = true;
         setState(State.THINKING);
         byte[] jpeg = CaptureService.latestJpeg();
-        final String q = (jpeg == null)
-                ? question + "（当前未看屏，没有截图）" : question;
+        final String q;
+        if (jpeg == null) {
+            q = Prefs.controlOn(this)
+                    ? question + "（当前未看屏，没有截图；如只需返回或回桌面可规划back/home，需要点击界面位置请不要猜坐标，用正常文字提醒先点看屏）"
+                    : question + "（当前未看屏，没有截图）";
+        } else {
+            q = question;
+        }
         DeepSeekClient.ask(apiKey, q, jpeg, new ArrayList<>(history),
                 Prefs.controlOn(this),
                 new DeepSeekClient.Callback() {
@@ -2060,6 +2162,7 @@ public class OverlayService extends Service {
                         handler.post(new Runnable() {
                             @Override public void run() {
                                 asking = false;
+                                if (blockedNow) return;
                                 // Phase-2: a plan reply becomes a
                                 // confirm card, never direct action.
                                 List<ControlService.Step> plan =
@@ -2068,6 +2171,7 @@ public class OverlayService extends Service {
                                                 : null;
                                 if (plan != null) {
                                     String say = ControlService.planSay(text);
+                                    boolean more = ControlService.planHasMore(text);
                                     history.add(question);
                                     history.add(say.isEmpty()
                                             ? "（拟了操作计划，等你确认）" : say);
@@ -2078,16 +2182,18 @@ public class OverlayService extends Service {
                                                 + "还没开启。去设置页「代操作」区按引导"
                                                 + "打开，再让我操作。", true);
                                     } else {
-                                        showConfirmCard(plan, say);
+                                        showConfirmCard(plan, say, more);
                                     }
                                     return;
                                 }
+                                String clean = ControlService.extractSayIfJson(text);
+                                String reply = clean != null ? clean : text;
                                 history.add(question);
-                                history.add(text);
+                                history.add(reply);
                                 while (history.size() > 40) history.remove(0);
                                 saveHistory();
-                                deliverAnswer(text, false);
-                                speak(text);
+                                deliverAnswer(reply, false);
+                                speak(reply);
                             }
                         });
                     }
@@ -2203,13 +2309,36 @@ public class OverlayService extends Service {
 
     // ---------- transient 流体云 flow ----------
 
-    private void submitQuestion(String q) {
-        if (asking) { toast("上一句还在想，等一下。"); return; }
+    private void submitQuestion(final String q) {
+        if (asking || pendingAsk) { toast("上一句还在想，等一下。"); return; }
         handler.removeCallbacks(autoDismiss);
         pendingAnswer = null;
+        boolean hadUiOverlay = barShown || cardShown || targetMode == Mode.HISTORY;
         hideInputBar(true);          // keyboard + bar gone, pill contracted
         hideCardInstant();
         if (targetMode != Mode.PILL) morphTo(Mode.PILL, null);
+        // If our own input bar / keyboard was covering the screen while
+        // capturing, wait briefly for IME dismissal + a clean frame first.
+        if (CaptureService.isRunning() && hadUiOverlay) {
+            pendingAsk = true;
+            setState(State.THINKING);
+            CaptureService.requestFreshFrame();
+            if (pendingAskRunnable != null) handler.removeCallbacks(pendingAskRunnable);
+            pendingAskRunnable = new Runnable() {
+                @Override public void run() {
+                    pendingAsk = false;
+                    pendingAskRunnable = null;
+                    if (blockedNow) return;
+                    questionShownAt = System.currentTimeMillis();
+                    showQuestionBubble(q);
+                    handler.removeCallbacks(questionToPill);
+                    handler.postDelayed(questionToPill, 1250);
+                    ask(q);
+                }
+            };
+            handler.postDelayed(pendingAskRunnable, 380);
+            return;
+        }
         questionShownAt = System.currentTimeMillis();
         showQuestionBubble(q);       // tiny bubble under pill, brief
         handler.removeCallbacks(questionToPill);
@@ -2539,6 +2668,11 @@ public class OverlayService extends Service {
 
     private void enterBlocked() {
         blockedNow = true;
+        pendingAsk = false;
+        if (pendingAskRunnable != null) {
+            handler.removeCallbacks(pendingAskRunnable);
+            pendingAskRunnable = null;
+        }
         handler.removeCallbacks(autoDismiss);
         handler.removeCallbacks(questionToPill);
         pendingAnswer = null;
@@ -2594,6 +2728,11 @@ public class OverlayService extends Service {
         if (screenReceiver != null) {
             try { unregisterReceiver(screenReceiver); } catch (Exception ignored) {}
             screenReceiver = null;
+        }
+        pendingAsk = false;
+        if (pendingAskRunnable != null) {
+            handler.removeCallbacks(pendingAskRunnable);
+            pendingAskRunnable = null;
         }
         handler.removeCallbacks(blocklistPoll);
         handler.removeCallbacks(autoDismiss);
@@ -2819,6 +2958,83 @@ public class OverlayService extends Service {
                 float x = bw * (i * 2 + 0.5f);
                 RectF r = new RectF(x, (h - bh) / 2, x + bw, (h + bh) / 2);
                 canvas.drawRoundRect(r, bw / 2, bw / 2, paint);
+            }
+        }
+    }
+
+    /** Thumbnail view for rainbow mini window with step target overlays. */
+    private class MiniPreviewView extends ImageView {
+        private List<ControlService.Step> steps;
+        private int activeIdx = -1;
+        private final Paint dotFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        MiniPreviewView(Context c) {
+            super(c);
+            dotFill.setStyle(Paint.Style.FILL);
+            dotRing.setStyle(Paint.Style.STROKE);
+            dotRing.setStrokeWidth(dp(2));
+            dotRing.setColor(0xFFFFFFFF);
+            textPaint.setColor(0xFFFFFFFF);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setTextSize(dp(9));
+            textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            linePaint.setStyle(Paint.Style.STROKE);
+            linePaint.setStrokeWidth(dp(2));
+        }
+
+        void setPreview(List<ControlService.Step> s, int idx) {
+            this.steps = s;
+            this.activeIdx = idx;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (steps == null || steps.isEmpty()) return;
+            float vw = getWidth(), vh = getHeight();
+            if (vw <= 0 || vh <= 0) return;
+            float left = 0, top = 0, drawW = vw, drawH = vh;
+            Drawable d = getDrawable();
+            if (d != null && d.getIntrinsicWidth() > 0 && d.getIntrinsicHeight() > 0) {
+                float bw = d.getIntrinsicWidth(), bh = d.getIntrinsicHeight();
+                float s = Math.min(vw / bw, vh / bh);
+                drawW = bw * s;
+                drawH = bh * s;
+                left = (vw - drawW) / 2f;
+                top = (vh - drawH) / 2f;
+            }
+            for (int i = 0; i < steps.size(); i++) {
+                ControlService.Step st = steps.get(i);
+                if (st.x < 0 || st.y < 0) continue;
+                float cx = left + drawW * (st.x / 1000f);
+                float cy = top + drawH * (st.y / 1000f);
+                boolean isCurrent = (activeIdx == i);
+                boolean isDone = (activeIdx > i);
+                if ("swipe".equals(st.type) && st.x2 >= 0 && st.y2 >= 0) {
+                    float ex = left + drawW * (st.x2 / 1000f);
+                    float ey = top + drawH * (st.y2 / 1000f);
+                    linePaint.setColor(isCurrent ? 0xFFFFEB3B
+                            : isDone ? 0x664DDB6B : 0xCC5AAAFF);
+                    canvas.drawLine(cx, cy, ex, ey, linePaint);
+                    dotFill.setColor(linePaint.getColor());
+                    canvas.drawCircle(ex, ey, dp(3), dotFill);
+                }
+                if (isCurrent) {
+                    dotFill.setColor(0xFFE53935);
+                    canvas.drawCircle(cx, cy, dp(9), dotFill);
+                    canvas.drawCircle(cx, cy, dp(9), dotRing);
+                } else if (activeIdx < 0) {
+                    dotFill.setColor(0xEE5AAAFF);
+                    canvas.drawCircle(cx, cy, dp(7), dotFill);
+                    canvas.drawCircle(cx, cy, dp(7), dotRing);
+                    canvas.drawText(String.valueOf(i + 1), cx, cy + dp(3), textPaint);
+                } else {
+                    dotFill.setColor(isDone ? 0x884DDB6B : 0x8899AABB);
+                    canvas.drawCircle(cx, cy, dp(4), dotFill);
+                }
             }
         }
     }
