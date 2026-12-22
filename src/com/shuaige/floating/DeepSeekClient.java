@@ -31,24 +31,20 @@ public final class DeepSeekClient {
             + "提醒他亲手完成并关闭看屏。看不清截图就直说看不清，让他描述或重新提问。"
             + "回答控制在150字以内，适合语音朗读，不要用markdown符号。";
 
-    // Phase-2: only used when the user turned 代操作 ON. The model
-    // proposes a plan; the user confirms each plan on a card before
-    // anything moves. Coordinates normalized 0..1000.
+    // v3.9 agent loop: user confirmed the TASK once; each call sees
+    // a fresh screenshot + action history and returns ONE next
+    // action. No magic phrase, no multi-step guessing ahead.
     private static final String CONTROL_RULES =
-            "用户已打开代操作开关。如果用户明确要求你替他操作手机（点、滑、打字、返回、回桌面），"
-            + "只回复一个JSON，不要任何其他文字："
-            + "{\"say\":\"一句话说明\",\"plan\":[{\"type\":\"tap\",\"x\":500,\"y\":500,\"desc\":\"点搜索框\"}]}。"
-            + "动作类型：tap{x,y,desc}、swipe{x,y,x2,y2,desc}、type{text,x,y,desc}、wait{ms,desc}、back、home。"
-            + "每步必须带desc：用中文写清目标控件是什么（如点右上角搜索图标、在搜索框输入），让用户确认时看得懂。"
-            + "type可带x,y表示输入框位置，未聚焦时先点选再打字；已聚焦可省略x,y。"
-            + "坐标是屏幕千分比：x横向0左1000右，y纵向0顶1000底，按截图估算要点的中心。"
-            + "最多5步，只做用户要求的那件事，不要多做。任务要翻页时只规划当前截图看得见的步骤，"
-            + "并在JSON里加\"more\":true表示后面还有，不要瞎猜下一页坐标。"
-            + "没有截图时除back/home外不要编造点击坐标，正常文字回答说明看不到屏幕。"
-            + "看不清位置就不要给计划，正常文字回答说明。"
-            + "绝不计划付款、输密码、输验证码、转账、删除、发送消息给别人这类不可逆或敏感动作；"
-            + "遇到这类要求用正常文字拒绝并提醒他亲手做。"
-            + "如果用户只是聊天提问，正常文字回答，不要输出JSON。";
+            "你是手机操作员，正在替用户完成任务。每轮给你当前屏幕截图、任务和已做动作，"
+            + "只决定下一步一个动作，只回复JSON不要其他文字："
+            + "{\"say\":\"一句话\",\"done\":false,\"action\":{\"type\":\"tap\",\"x\":500,\"y\":500,\"desc\":\"点搜索框\"}}。"
+            + "任务已完成时回复{\"say\":\"完成说明\",\"done\":true}。"
+            + "动作：open_app{app,desc}直接打开应用（找/打开某App必须用它，不要在桌面翻页猜图标）；"
+            + "tap{x,y,desc}；swipe{x,y,x2,y2,desc}；type{text,x,y,desc}；wait{ms,desc}；back；home。"
+            + "坐标屏幕千分比x0左1000右y0顶1000底，按截图估目标中心；desc中文写清目标。"
+            + "先看截图判断上一步是否生效，没生效就换方法，不要重复同一个失败动作。"
+            + "看不清就swipe或back换个画面，不要瞎点。没有截图时只能open_app/back/home。"
+            + "绝不付款、输密码验证码、转账、删除、给别人发消息；到付款/密码界面就done=true并在say里提醒用户亲手完成。";
 
     public interface Callback {
         void onReply(String text);
@@ -119,6 +115,73 @@ public final class DeepSeekClient {
                     String text = json.getJSONArray("choices").getJSONObject(0)
                             .getJSONObject("message").getString("content").trim();
                     cb.onReply(text.isEmpty() ? "我没想好，你再说一遍。" : text);
+                } catch (Exception e) {
+                    cb.onError("网络出错：" + e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+
+    /** v3.9 one agent-loop decision: task + action history + fresh
+     *  screenshot -> single-action JSON reply. */
+    public static void agentStep(final String apiKey, final String task,
+                                 final List<String> actionHistory,
+                                 final byte[] jpegOrNull, final Callback cb) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("model", MODEL);
+                    body.put("reasoning_effort", "high");
+                    body.put("thinking", new JSONObject().put("type", "enabled"));
+                    body.put("max_tokens", 1200);
+                    JSONArray messages = new JSONArray();
+                    messages.put(new JSONObject().put("role", "system")
+                            .put("content", CONTROL_RULES));
+                    StringBuilder prompt = new StringBuilder();
+                    prompt.append("任务：").append(task).append("\n已做动作：");
+                    if (actionHistory.isEmpty()) prompt.append("（还没开始）");
+                    for (String h : actionHistory) prompt.append("\n- ").append(h);
+                    prompt.append("\n看当前截图，决定下一步一个动作。");
+                    if (jpegOrNull == null) prompt.append("（当前无截图）");
+                    JSONArray content = new JSONArray();
+                    content.put(new JSONObject().put("type", "text")
+                            .put("text", prompt.toString()));
+                    if (jpegOrNull != null && jpegOrNull.length > 0) {
+                        String uri = "data:image/jpeg;base64,"
+                                + Base64.encodeToString(jpegOrNull, Base64.NO_WRAP);
+                        content.put(new JSONObject().put("type", "image_url")
+                                .put("image_url", new JSONObject().put("url", uri)));
+                    }
+                    messages.put(new JSONObject().put("role", "user")
+                            .put("content", content));
+                    body.put("messages", messages);
+                    HttpURLConnection conn = (HttpURLConnection)
+                            new URL(ENDPOINT).openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(60000);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                    OutputStream os = conn.getOutputStream();
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    os.close();
+                    int code = conn.getResponseCode();
+                    InputStream in = (code >= 200 && code < 300)
+                            ? conn.getInputStream() : conn.getErrorStream();
+                    String resp = readAll(in);
+                    conn.disconnect();
+                    if (code < 200 || code >= 300) {
+                        cb.onError("请求失败（HTTP " + code + "）");
+                        return;
+                    }
+                    String text = new JSONObject(resp).getJSONArray("choices")
+                            .getJSONObject(0).getJSONObject("message")
+                            .getString("content").trim();
+                    cb.onReply(text);
                 } catch (Exception e) {
                     cb.onError("网络出错：" + e.getMessage());
                 }

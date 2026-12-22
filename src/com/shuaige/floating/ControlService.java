@@ -22,9 +22,9 @@ import java.util.List;
  * - Master switch Prefs.controlOn() DEFAULT OFF; this service may be
  *   enabled in system settings yet still refuses every action while
  *   the switch is off.
- * - It only executes an explicit plan the user confirmed on the
- *   floating confirm card (OverlayService). No autonomous loop:
- *   max MAX_STEPS steps, then it stops and waits for a new request.
+ * - v3.9 agent loop: user confirms the TASK once on the card, then
+ *   OverlayService loops screenshot->one action->execute, capped at
+ *   MAX_STEPS, red stop / blocklist abort instantly.
  * - Sensitive apps (Prefs blocklist) are checked by OverlayService
  *   before EVERY step; entering one aborts the plan instantly.
  * - Typing into a password field is refused here, always.
@@ -32,7 +32,7 @@ import java.util.List;
  *   the focused input field for a confirmed "type" step.
  */
 public class ControlService extends AccessibilityService {
-    static final int MAX_STEPS = 5;
+    static final int MAX_STEPS = 12; // v3.9 agent loop cap
 
     private static ControlService instance;
 
@@ -71,6 +71,7 @@ public class ControlService extends AccessibilityService {
         public int x, y, x2, y2; // normalized 0..1000
         public String text;      // for type
         public String desc;      // v3.8: model Chinese target description
+        public String app;       // v3.9: open_app target name/package
         public int ms;           // for wait
 
         /** Confirm-card wording: readable target first, coords after. */
@@ -86,6 +87,9 @@ public class ControlService extends AccessibilityService {
             if ("wait".equals(type))
                 return (d.isEmpty() ? "等待" : d) + " "
                         + Math.max(1, Math.round(ms / 1000f)) + " 秒";
+            if ("open_app".equals(type))
+                return d.isEmpty() ? "打开" + app : d;
+            if ("done".equals(type)) return d.isEmpty() ? "完成" : d;
             if ("back".equals(type)) return d.isEmpty() ? "按返回键" : d;
             if ("home".equals(type)) return d.isEmpty() ? "回到桌面" : d;
             return "未知动作";
@@ -120,6 +124,7 @@ public class ControlService extends AccessibilityService {
                 st.y2 = clamp1000(o.optInt("y2", -1));
                 st.text = o.optString("text", "");
                 st.desc = o.optString("desc", "").trim();
+                st.app = o.optString("app", "").trim();
                 if (st.desc.length() > 60) st.desc = st.desc.substring(0, 60);
                 st.ms = Math.max(300, Math.min(5000, o.optInt("ms", 800)));
                 if ("tap".equals(st.type)) {
@@ -135,8 +140,11 @@ public class ControlService extends AccessibilityService {
                     if (t.contains("密码") || t.contains("验证码")
                             || t.contains("口令") || t.contains("password"))
                         continue;
+                } else if ("open_app".equals(st.type)) {
+                    if (st.app.isEmpty() || st.app.length() > 60) continue;
                 } else if (!"wait".equals(st.type) && !"back".equals(st.type)
-                        && !"home".equals(st.type)) {
+                        && !"home".equals(st.type)
+                        && !"done".equals(st.type)) {
                     continue;
                 }
                 out.add(st);
@@ -145,6 +153,33 @@ public class ControlService extends AccessibilityService {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** v3.9: parse ONE agent-loop action:
+     *  {"say":"...","done":false,"action":{...}} or legacy plan[0].
+     *  done=true (or action type done) -> Step type "done". */
+    public static Step parseAction(String reply) {
+        if (reply == null) return null;
+        String s = reply.trim();
+        int a = s.indexOf('{'); int b = s.lastIndexOf('}');
+        if (a < 0 || b <= a) return null;
+        try {
+            JSONObject root = new JSONObject(s.substring(a, b + 1));
+            if (root.optBoolean("done", false)) {
+                Step d = new Step(); d.type = "done";
+                d.desc = root.optString("say", "").trim();
+                return d;
+            }
+            JSONObject act = root.optJSONObject("action");
+            if (act == null) {
+                java.util.List<Step> plan = parsePlan(reply);
+                return (plan == null || plan.isEmpty()) ? null : plan.get(0);
+            }
+            JSONObject wrap = new JSONObject();
+            wrap.put("plan", new JSONArray().put(act));
+            java.util.List<Step> one = parsePlan(wrap.toString());
+            return (one == null || one.isEmpty()) ? null : one.get(0);
+        } catch (Exception e) { return null; }
     }
 
     public static String planSay(String reply) {
@@ -223,6 +258,8 @@ public class ControlService extends AccessibilityService {
             } else if ("home".equals(step.type)) {
                 boolean ok = svc.performGlobalAction(GLOBAL_ACTION_HOME);
                 cb.onDone(ok, ok ? "" : "回桌面没生效。");
+            } else if ("open_app".equals(step.type)) {
+                openApp(ctx, step.app, cb);
             } else if ("type".equals(step.type)) {
                 svc.typeStep(ctx, step, screenW, screenH, cb);
             } else if ("tap".equals(step.type) || "swipe".equals(step.type)) {
@@ -255,6 +292,86 @@ public class ControlService extends AccessibilityService {
             }
         } catch (Exception e) {
             cb.onDone(false, "执行出错：" + e.getMessage());
+        }
+    }
+
+    // v3.9 open_app: known Chinese names -> package, else launcher
+    // label lookup. Finding 美团 opens it; no page-swiping guessing.
+    private static final String[][] KNOWN_APPS = {
+        {"美团外卖", "com.sankuai.meituan.takeoutnew"},
+        {"美团", "com.sankuai.meituan"}, {"大众点评", "com.dianping.v1"},
+        {"饿了么", "me.ele"}, {"淘宝", "com.taobao.taobao"},
+        {"天猫", "com.tmall.wireless"}, {"京东", "com.jingdong.app.mall"},
+        {"拼多多", "com.xunmeng.pinduoduo"}, {"闲鱼", "com.taobao.idlefish"},
+        {"抖音", "com.ss.android.ugc.aweme"}, {"快手", "com.smile.gifmaker"},
+        {"微信", "com.tencent.mm"}, {"QQ音乐", "com.tencent.qqmusic"},
+        {"QQ", "com.tencent.mobileqq"}, {"哔哩哔哩", "tv.danmaku.bili"},
+        {"B站", "tv.danmaku.bili"}, {"小红书", "com.xingin.xhs"},
+        {"微博", "com.sina.weibo"}, {"知乎", "com.zhihu.android"},
+        {"今日头条", "com.ss.android.article.news"},
+        {"高德地图", "com.autonavi.minimap"}, {"高德", "com.autonavi.minimap"},
+        {"百度地图", "com.baidu.BaiduMap"}, {"百度", "com.baidu.searchbox"},
+        {"网易云音乐", "com.netease.cloudmusic"},
+        {"腾讯视频", "com.tencent.qqlive"}, {"爱奇艺", "com.qiyi.video"},
+        {"优酷", "com.youku.phone"}, {"芒果TV", "com.hunantv.imgo.activity"},
+        {"12306", "com.MobileTicket"}, {"携程", "ctrip.android.view"},
+        {"滴滴", "com.sdu.didi.psnger"}, {"得物", "com.shizhuang.duapp"},
+        {"支付宝", "com.eg.android.AlipayGphone"},
+    };
+
+    static String resolvePackage(android.content.Context ctx, String name) {
+        if (name == null) return null;
+        String n = name.trim();
+        android.content.pm.PackageManager pm = ctx.getPackageManager();
+        if (n.contains(".") && pm.getLaunchIntentForPackage(n) != null)
+            return n;
+        for (String[] kv : KNOWN_APPS) {
+            if (n.contains(kv[0])
+                    && pm.getLaunchIntentForPackage(kv[1]) != null)
+                return kv[1];
+        }
+        // Launcher label lookup (manifest <queries> MAIN/LAUNCHER).
+        android.content.Intent q = new android.content.Intent(
+                android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_LAUNCHER);
+        java.util.List<android.content.pm.ResolveInfo> apps =
+                pm.queryIntentActivities(q, 0);
+        String fuzzy = null;
+        for (android.content.pm.ResolveInfo ri : apps) {
+            CharSequence label = ri.loadLabel(pm);
+            if (label == null) continue;
+            String l = label.toString().trim();
+            if (l.equals(n)) return ri.activityInfo.packageName;
+            if (fuzzy == null && (l.contains(n) || n.contains(l))
+                    && l.length() > 1)
+                fuzzy = ri.activityInfo.packageName;
+        }
+        return fuzzy;
+    }
+
+    private static void openApp(android.content.Context ctx, String name,
+                                StepCallback cb) {
+        String pkg = resolvePackage(ctx, name);
+        if (pkg == null) {
+            cb.onDone(false, "没找到「" + name + "」这个应用，可能没装。");
+            return;
+        }
+        if (Prefs.isBlocked(ctx, pkg)) {
+            cb.onDone(false, "那是敏感 App，我不打开不操作，你亲手开。");
+            return;
+        }
+        android.content.Intent launch =
+                ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch == null) {
+            cb.onDone(false, "「" + name + "」打不开。");
+            return;
+        }
+        launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            ctx.startActivity(launch);
+            cb.onDone(true, "");
+        } catch (Exception e) {
+            cb.onDone(false, "打开失败：" + e.getMessage());
         }
     }
 

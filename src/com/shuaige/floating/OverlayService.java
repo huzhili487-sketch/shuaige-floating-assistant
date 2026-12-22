@@ -155,9 +155,16 @@ public class OverlayService extends Service {
     private TextView confirmText;
     private WindowManager.LayoutParams confirmParams;
     private boolean confirmShown;
-    private List<ControlService.Step> pendingPlan;
     private boolean executingPlan;
-    private boolean planMore; // v3.8 model said more pages follow
+    // v3.9 agent loop state: task confirmed once, then
+    // screenshot -> one action -> execute -> verify, max 12.
+    private String pendingTask;
+    private boolean agentRunning;
+    private String agentTask;
+    private int agentStepCount;
+    private int agentStuck;
+    private long agentLastHash;
+    private final List<String> agentHistory = new ArrayList<>();
     // Mini preview window (user form 2026-12-22, like Agent-VScreen
     // screenshot): top-left mini phone, rainbow border for easy
     // distinction, live frame thumbnail ~1fps + step status + red
@@ -1659,6 +1666,41 @@ public class OverlayService extends Service {
         return false;
     }
 
+    /** v3.9 intent: any request implying find/open/do on the phone
+     *  enters control mode when the switch is on. No magic phrase:
+     *  "美团呢" is a task. Pure questions stay chat. */
+    static boolean isControlIntent(String q) {
+        if (q == null) return false;
+        String t = q.trim();
+        if (t.isEmpty()) return false;
+        if (isControlTrigger(t)) return true;
+        String[] apps = {"美团", "饿了么", "淘宝", "京东", "拼多多", "抖音",
+                "微信", "支付宝", "高德", "百度", "哔哩哔哩", "B站", "小红书",
+                "微博", "知乎", "网易云", "QQ音乐", "腾讯视频", "爱奇艺",
+                "优酷", "12306", "携程", "滴滴", "大众点评", "闲鱼", "快手",
+                "今日头条", "相机", "相册", "浏览器", "应用商店", "得物"};
+        boolean mentionsApp = false;
+        for (String a : apps) if (t.contains(a)) { mentionsApp = true; break; }
+        String[] verbs = {"打开", "开启", "启动", "进入", "找", "搜", "点",
+                "滑", "翻", "输入", "关闭", "退出", "返回", "回桌面", "订",
+                "买", "播放", "暂停", "下一首", "帮我", "替我", "去看",
+                "看看", "看一下", "完成", "操作", "下单", "点外卖", "叫车"};
+        boolean hasVerb = false;
+        for (String v : verbs) if (t.contains(v)) { hasVerb = true; break; }
+        // Pure knowledge questions stay chat unless action on phone.
+        String[] questions = {"为什么", "是什么", "什么意思", "怎么回事",
+                "多少", "几号", "天气", "介绍一下", "讲讲"};
+        boolean pureQ = false;
+        for (String w : questions) if (t.contains(w)) { pureQ = true; break; }
+        if (pureQ && !hasVerb) return false;
+        if (mentionsApp) return true;
+        if (hasVerb) return true;
+        // Short "X呢 / X在哪" = find X on the phone.
+        if (t.length() <= 10 && (t.endsWith("呢") || t.contains("在哪")))
+            return true;
+        return false;
+    }
+
     private void createConfirmWindow() {
         confirmRoot = new LinearLayout(this);
         confirmRoot.setOrientation(LinearLayout.VERTICAL);
@@ -1695,7 +1737,7 @@ public class OverlayService extends Service {
         pressEffect(go);
         cancel.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                pendingPlan = null;
+                pendingTask = null;
                 hideConfirmCard();
                 hideMini();
                 deliverAnswer("好，不操作了。", false);
@@ -1703,10 +1745,10 @@ public class OverlayService extends Service {
         });
         go.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                List<ControlService.Step> plan = pendingPlan;
-                pendingPlan = null;
+                String task = pendingTask;
+                pendingTask = null;
                 hideConfirmCard();
-                if (plan != null) executePlan(plan, 0);
+                if (task != null) startAgent(task);
             }
         });
         confirmRoot.addView(row);
@@ -1721,109 +1763,195 @@ public class OverlayService extends Service {
                 + PILL_VISUAL_H_DP + 12);
     }
 
-    private void showConfirmCard(List<ControlService.Step> plan, String say) {
-        if (blockedNow || !windowShown || confirmRoot == null) return;
-        hideCardInstant();
-        hideQuestionBubble();
-        pendingPlan = plan;
-        StringBuilder sb = new StringBuilder();
-        if (say != null && !say.isEmpty()) sb.append(say).append("\n");
-        for (int i = 0; i < plan.size(); i++) {
-            sb.append(i + 1).append(". ")
-                    .append(plan.get(i).describe()).append("\n");
-        }
-        sb.append("点「执行」才开始，敏感 App 里会自动停。");
-        confirmText.setText(sb.toString());
-        if (!confirmShown) {
-            confirmShown = safeAdd(confirmRoot, confirmParams);
-        }
-        if (miniThumb != null) miniThumb.setPlan(plan, -1);
-        showMini("等你确认，点「执行」才开始");
-        if (Prefs.ttsOn(this)) speak("我准备这样操作，你看确认卡，点执行才开始。");
-    }
-
     void hideConfirmCard() {
         if (!confirmShown) return;
         confirmShown = false;
         safeRemove(confirmRoot);
     }
 
-    /** Abort any pending/executing plan (blocked app, destroy). */
-    private void abortPlan() {
-        pendingPlan = null;
-        executingPlan = false;
-        hideConfirmCard();
-        hideMini();
+    /** v3.9: confirm the TASK once; no per-step confirm after. */
+    private void showTaskConfirm(String task) {
+        if (blockedNow || !windowShown || confirmRoot == null) return;
+        hideCardInstant();
+        hideQuestionBubble();
+        pendingTask = task;
+        confirmText.setText("任务：" + task
+                + "\n点「执行」我一步步做（最多12步），小窗直播，"
+                + "红色停止随时停。敏感 App 自动停，付款你亲手。");
+        if (!confirmShown) confirmShown = safeAdd(confirmRoot, confirmParams);
+        showMini("等你确认任务");
+        if (Prefs.ttsOn(this)) speak("任务我记下了，点执行我就开始。");
     }
 
-    private void executePlan(final List<ControlService.Step> plan,
-                             final int idx) {
-        // Re-check EVERY step: switch on, not blocked, fg not sensitive.
+    private void startAgent(String task) {
+        agentTask = task;
+        agentRunning = true;
+        executingPlan = true;
+        agentStepCount = 0;
+        agentStuck = 0;
+        agentLastHash = 0;
+        agentHistory.clear();
+        history.add(task);
+        history.add("（开始代操作）");
+        while (history.size() > 40) history.remove(0);
+        saveHistory();
+        showMini("开始：" + task);
+        agentIterate();
+    }
+
+    private void finishAgent(String msg, boolean isError) {
+        agentRunning = false;
+        executingPlan = false;
+        hideMini();
+        history.add(msg);
+        while (history.size() > 40) history.remove(0);
+        saveHistory();
+        deliverAnswer(msg, isError);
+        if (!isError) speak(msg);
+    }
+
+    /** One loop turn: guards -> fresh screenshot -> model ONE
+     *  action -> execute -> wait -> next turn verifies. */
+    private void agentIterate() {
+        if (!agentRunning) return;
         String fg = foregroundPackage();
         boolean fgBlocked = fg != null && !Prefs.isIgnored(fg)
                 && !isImePackage(fg) && Prefs.isBlocked(this, fg);
         if (!Prefs.controlOn(this) || blockedNow || fgBlocked) {
-            executingPlan = false;
-            hideMini();
-            deliverAnswer("已停止操作："
+            finishAgent("已停止操作："
                     + (fgBlocked || blockedNow
-                            ? "现在是敏感 App，我不操作。"
+                            ? "现在是敏感 App，我不操作，付款密码你亲手来。"
                             : "代操作开关关着。"), true);
             return;
         }
-        if (idx >= plan.size()) {
-            executingPlan = false;
-            hideMini();
-            StringBuilder done = new StringBuilder("操作完了：");
-            for (int i = 0; i < plan.size(); i++) {
-                done.append(i + 1).append(".")
-                        .append(plan.get(i).describe()).append("；");
-            }
-            if (planMore) {
-                done.append("后面还有，你再说一句「帮我完成」我接着看新画面规划。");
-            }
-            deliverAnswer(done.toString(), false);
+        if (agentStepCount >= ControlService.MAX_STEPS) {
+            finishAgent("做了12步还没完成，先停下。已做："
+                    + joinHistory() + "。你看看现在页面，再告诉我下一步。", true);
             return;
         }
-        executingPlan = true;
-        final ControlService.Step step = plan.get(idx);
-        if (miniThumb != null) miniThumb.setPlan(plan, idx);
-        showMini("第 " + (idx + 1) + "/" + plan.size() + " 步："
-                + step.describe());
-        // v3.8: only guard our own centered pill zone (permille
-        // y<32 && x 320..680); corner buttons are legitimate targets.
+        if (agentStuck >= 3) {
+            finishAgent("卡住了，试了几次画面没变化。已做："
+                    + joinHistory() + "。你接手看一下，或换个说法让我再试。", true);
+            return;
+        }
+        String apiKey = Prefs.loadApiKey(this);
+        if (apiKey == null || apiKey.isEmpty()) {
+            finishAgent("还没填 DeepSeek API Key，去设置页填了再让我操作。", true);
+            return;
+        }
+        showMini("第 " + (agentStepCount + 1) + "/12 步：看屏幕想下一步…");
+        CaptureService.requestFreshFrame();
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!agentRunning) return;
+                final byte[] jpeg = CaptureService.latestJpeg();
+                long hash = jpeg == null ? 0
+                        : java.util.Arrays.hashCode(jpeg);
+                if (hash != 0 && hash == agentLastHash
+                        && agentStepCount > 0) {
+                    agentStuck++; // last action changed nothing visible
+                } else if (hash != 0) {
+                    agentStuck = 0;
+                }
+                agentLastHash = hash;
+                if (agentStuck >= 3) { agentIterate(); return; }
+                DeepSeekClient.agentStep(apiKey, agentTask,
+                        new ArrayList<>(agentHistory), jpeg,
+                        new DeepSeekClient.Callback() {
+                            @Override public void onReply(String reply) {
+                                handler.post(new Runnable() {
+                                    @Override public void run() {
+                                        onAgentDecision(reply);
+                                    }
+                                });
+                            }
+                            @Override public void onError(String message) {
+                                handler.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (agentRunning)
+                                            finishAgent(message, true);
+                                    }
+                                });
+                            }
+                        });
+            }
+        }, 450);
+    }
+
+    private String joinHistory() {
+        StringBuilder sb = new StringBuilder();
+        for (String h : agentHistory) {
+            if (sb.length() > 0) sb.append("；");
+            sb.append(h);
+        }
+        return sb.length() == 0 ? "（还没做成一步）" : sb.toString();
+    }
+
+    private void onAgentDecision(String reply) {
+        if (!agentRunning) return;
+        ControlService.Step step = ControlService.parseAction(reply);
+        String say = ControlService.planSay(reply);
+        if (step == null) {
+            agentStuck++;
+            agentHistory.add("没看清下一步，重新看");
+            agentIterate();
+            return;
+        }
+        if ("done".equals(step.type)) {
+            finishAgent(say.isEmpty()
+                    ? (step.desc == null || step.desc.isEmpty()
+                            ? "完成了。" : step.desc)
+                    : say, false);
+            return;
+        }
+        // Pill-zone guard (tap-like only; open_app has no coords).
         if (("tap".equals(step.type) || "swipe".equals(step.type)
                 || "type".equals(step.type))
                 && step.y >= 0 && step.y < 32
                 && step.x > 320 && step.x < 680) {
-            executingPlan = false;
-            hideMini();
-            deliverAnswer("已停止：目标压在顶部药丸上，怕点错自己，不执行。", true);
+            agentStuck++;
+            agentHistory.add("目标压在药丸上，跳过换方法");
+            agentIterate();
             return;
         }
-        dodgeMiniIfBlocking(step);
+        agentStepCount++;
+        final ControlService.Step cur = step;
+        List<ControlService.Step> one = new ArrayList<>();
+        one.add(cur);
+        if (miniThumb != null) miniThumb.setPlan(one, 0);
+        showMini("第 " + agentStepCount + "/12 步：" + cur.describe());
+        dodgeMiniIfBlocking(cur);
         DisplayMetrics rm = realMetrics();
-        ControlService.execute(this, step, rm.widthPixels, rm.heightPixels,
+        ControlService.execute(this, cur, rm.widthPixels, rm.heightPixels,
                 new ControlService.StepCallback() {
                     @Override public void onDone(final boolean ok,
                                                  final String message) {
                         handler.postDelayed(new Runnable() {
                             @Override public void run() {
-                                if (!executingPlan) return; // aborted
-                                if (!ok) {
-                                    executingPlan = false;
-                                    hideMini();
-                                    deliverAnswer("第 " + (idx + 1)
-                                            + " 步没成，停下了。"
-                                            + (message == null ? "" : message),
-                                            true);
-                                    return;
+                                if (!agentRunning) return; // stopped
+                                if (ok) {
+                                    agentHistory.add(cur.describe());
+                                } else {
+                                    agentStuck++;
+                                    agentHistory.add(cur.describe()
+                                            + "（失败："
+                                            + (message == null ? "" : message)
+                                            + "，换方法）");
                                 }
-                                executePlan(plan, idx + 1);
+                                agentIterate(); // verify with fresh shot
                             }
-                        }, stepDelayMs(step));
+                        }, stepDelayMs(cur));
                     }
                 });
+    }
+
+    /** Abort any pending/executing plan (blocked app, destroy). */
+    private void abortPlan() {
+        pendingTask = null;
+        agentRunning = false;
+        executingPlan = false;
+        hideConfirmCard();
+        hideMini();
     }
 
     /** v3.8: if the tap target sits under the mini window, move the
@@ -1846,6 +1974,7 @@ public class OverlayService extends Service {
 
     /** v3.8: wait longer after actions that change the page. */
     private long stepDelayMs(ControlService.Step step) {
+        if ("open_app".equals(step.type)) return 1600;
         if ("tap".equals(step.type)) return 900;
         if ("swipe".equals(step.type)) return 700;
         if ("type".equals(step.type)) return 500;
@@ -2091,18 +2220,21 @@ public class OverlayService extends Service {
     // ---------- ask / voice / tts ----------
 
     private void ask(final String question) {
-        if (asking) { toast("上一句还在想，等一下。"); return; }
-        if (isControlTrigger(question) && !Prefs.controlOn(this)) {
-            showError("代操作开关还关着（默认关）。去设置页「代操作」区打开开关，"
-                    + "再启用无障碍服务，然后打字或语音说「帮我完成…」我才会拟计划，"
-                    + "确认后才操作。");
-            return;
-        }
-        if (isControlTrigger(question) && Prefs.controlOn(this)
-                && !ControlService.isConnected()) {
-            // v3.8: don't burn an API call when accessibility is off.
-            showError("代操作开关开了，但无障碍服务还没开启。"
-                    + "去设置页「代操作」区按引导打开，再让我操作。");
+        if (asking || agentRunning) { toast("正在忙，等一下。"); return; }
+        // v3.9: intent, not magic phrase. "美团呢" is a task.
+        if (isControlIntent(question)) {
+            if (!Prefs.controlOn(this)) {
+                showError("这是要我动手的事，代操作开关还关着（默认关）。"
+                        + "去设置页「代操作」区打开开关并启用无障碍服务，"
+                        + "之后你说「美团呢」我就会去打开，不用固定话术。");
+                return;
+            }
+            if (!ControlService.isConnected()) {
+                showError("代操作开关开了，但无障碍服务还没开启。"
+                        + "去设置页「代操作」区按引导打开，再让我操作。");
+                return;
+            }
+            showTaskConfirm(question);
             return;
         }
         String apiKey = Prefs.loadApiKey(this);
@@ -2116,7 +2248,7 @@ public class OverlayService extends Service {
         final String q = (jpeg == null)
                 ? question + "（当前未看屏，没有截图）" : question;
         DeepSeekClient.ask(apiKey, q, jpeg, new ArrayList<>(history),
-                Prefs.controlOn(this),
+                false, // chat only; actions go through agent loop
                 new DeepSeekClient.Callback() {
                     @Override public void onReply(String replyText) {
                         final String text0 = replyText;
@@ -2124,30 +2256,6 @@ public class OverlayService extends Service {
                             @Override public void run() {
                                 String text = text0;
                                 asking = false;
-                                // Phase-2: a plan reply becomes a
-                                // confirm card, never direct action.
-                                List<ControlService.Step> plan =
-                                        Prefs.controlOn(OverlayService.this)
-                                                ? ControlService.parsePlan(text)
-                                                : null;
-                                if (plan != null) {
-                                    planMore = ControlService.planHasMore(text);
-                                    String say = ControlService.planSay(text);
-                                    history.add(question);
-                                    history.add(say.isEmpty()
-                                            ? "（拟了操作计划，等你确认）" : say);
-                                    while (history.size() > 40) history.remove(0);
-                                    saveHistory();
-                                    if (!ControlService.isConnected()) {
-                                        deliverAnswer("代操作开关开了，但无障碍服务"
-                                                + "还没开启。去设置页「代操作」区按引导"
-                                                + "打开，再让我操作。", true);
-                                    } else {
-                                        showConfirmCard(plan, say);
-                                    }
-                                    return;
-                                }
-                                // v3.8: never show raw plan JSON / TTS it.
                                 String clean = ControlService.extractSayIfJson(text);
                                 if (clean != null) text = clean;
                                 history.add(question);

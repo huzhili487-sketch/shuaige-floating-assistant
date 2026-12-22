@@ -285,13 +285,13 @@ grep -q '"sha256"' $SRC/Updater.java && grep -q "fileSha256" $SRC/Updater.java \
   && pass "I22 published sha256 checked when present" || fail "I22 sha256 check missing"
 
 # I23 v3.7 Phase-2 代操作 (default OFF, confirm-required, abort-safe)
-grep -q "MAX_STEPS = 5" $SRC/ControlService.java \
+grep -q "MAX_STEPS = 12" $SRC/ControlService.java \
   && grep -q "parsePlan" $SRC/ControlService.java \
-  && pass "I23 plan capped at 5 steps, parsed not auto-run" || fail "I23 plan cap missing"
-grep -q "showConfirmCard" $SRC/OverlayService.java \
+  && pass "I23 agent loop capped at 12 steps" || fail "I23 plan cap missing"
+grep -q "showTaskConfirm" $SRC/OverlayService.java \
   && grep -q '"执行"' $SRC/OverlayService.java \
   && grep -q '"取消"' $SRC/OverlayService.java \
-  && pass "I23 confirm card with 执行/取消 before any action" || fail "I23 confirm card missing"
+  && pass "I23 task confirm card 执行/取消 before loop" || fail "I23 confirm card missing"
 grep -q "abortPlan" $SRC/OverlayService.java \
   && grep -q "fgBlocked" $SRC/OverlayService.java \
   && grep -q "Prefs.isBlocked(this, fg)" $SRC/OverlayService.java \
@@ -337,8 +337,8 @@ grep -q "FRAME_LOCK" $SRC/CaptureService.java \
   && pass "I24 latestFrame lock vs recycle race" || fail "I24 frame race"
 grep -q "controlOn ? 1200" $SRC/DeepSeekClient.java \
   && grep -q "desc" $SRC/DeepSeekClient.java \
-  && grep -q "more" $SRC/DeepSeekClient.java \
-  && pass "I24 control max_tokens 1200 + desc/more rules" || fail "I24 control rules thin"
+  && grep -q "open_app" $SRC/DeepSeekClient.java \
+  && pass "I24 control max_tokens 1200 + desc/open_app rules" || fail "I24 control rules thin"
 grep -q "planHasMore" $SRC/ControlService.java \
   && grep -q "extractSayIfJson" $SRC/ControlService.java \
   && grep -q "extractSayIfJson" $SRC/OverlayService.java \
@@ -354,6 +354,28 @@ grep -q "MiniPreviewView" $SRC/OverlayService.java \
 grep -q "step.y < 32" $SRC/OverlayService.java \
   && grep -q "后台操作" $SRC/OverlayService.java \
   && pass "I24 pill-zone guard narrowed + more triggers" || fail "I24 guard/triggers"
+
+# I25 v3.9 real agent loop (user video: typed 美团呢, only chatted)
+grep -q "isControlIntent" $SRC/OverlayService.java \
+  && grep -q "美团呢" $SRC/OverlayService.java \
+  && pass "I25 intent detection, no magic phrase (美团呢 is a task)" || fail "I25 intent missing"
+grep -q "agentIterate" $SRC/OverlayService.java \
+  && grep -q "agentStep" $SRC/DeepSeekClient.java \
+  && grep -q "parseAction" $SRC/ControlService.java \
+  && pass "I25 screenshot->one action->execute->verify loop" || fail "I25 agent loop missing"
+grep -q "open_app" $SRC/ControlService.java \
+  && grep -q "resolvePackage" $SRC/ControlService.java \
+  && grep -q "queryIntentActivities" $SRC/ControlService.java \
+  && grep -q "com.sankuai.meituan" $SRC/ControlService.java \
+  && pass "I25 open_app resolves names+launcher labels, launches directly" || fail "I25 open_app missing"
+grep -q "agentStuck" $SRC/OverlayService.java \
+  && grep -q "卡住了" $SRC/OverlayService.java \
+  && pass "I25 stuck detection + honest report" || fail "I25 stuck handling missing"
+grep -q "showTaskConfirm" $SRC/OverlayService.java \
+  && grep -q "startAgent" $SRC/OverlayService.java \
+  && pass "I25 confirm task once, no per-step confirm" || fail "I25 task confirm missing"
+grep -q "Prefs.isBlocked(ctx, pkg)" $SRC/ControlService.java \
+  && pass "I25 open_app refuses blocked/sensitive packages" || fail "I25 open_app blocklist missing"
 
 echo
 [ $FAIL = 0 ] && echo "ALL INVARIANTS PASS" || echo "INVARIANT FAILURES ABOVE"
