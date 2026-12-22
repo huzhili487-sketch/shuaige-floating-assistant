@@ -1,0 +1,1 @@
+# shuaige-floating-assistant
